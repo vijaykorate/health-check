@@ -8,7 +8,12 @@ import { NextResponse } from "next/server";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-export const dynamic = "force-static";
+// Serve the agent fresh on every request. The script is read at request time
+// (not cached as a build-time static asset) and sent with no-store, so a newly
+// deployed agent reaches technicians immediately. A stale 5-min CDN cache here
+// previously meant a just-fixed agent could still hand out the OLD script for
+// minutes — making "which agent actually ran?" impossible to reason about.
+export const dynamic = "force-dynamic";
 
 export function GET() {
   let script: string;
@@ -23,7 +28,7 @@ export function GET() {
   return new NextResponse(script, {
     headers: {
       "Content-Type": "text/plain; charset=utf-8",
-      "Cache-Control": "public, max-age=300",
+      "Cache-Control": "no-store, no-cache, must-revalidate",
     },
   });
 }
