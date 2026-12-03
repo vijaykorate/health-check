@@ -104,6 +104,10 @@ export interface PockitJob {
    *  ORDER_ID key. Used for display + the report download filename. */
   serviceOrderNo: string;
   jobCardNo: string;
+  /** Internal numeric job_card.ID — required to resolve the authoritative
+   *  REQUIRES_HEALTH_CHECK flag (a sub-service level flag; ORDER_ID alone is not
+   *  enough). Passed as ?jobCardId= to GET /v1/orders/:orderId/health-check. */
+  jobCardId: string;
   customerId: string;
   customerName: string;
   customerMobile: string;
@@ -163,14 +167,14 @@ export async function fetchTechnicianJobs(
     // code 200 = query succeeded (data may be empty). Anything else (e.g. an
     // evicted/expired token → "Failed to get jobCard information") = failure.
     if (json?.code !== 200 || !Array.isArray(json.data)) return null;
-    // Only Health Check jobs belong in this app — exclude other service types
-    // (e.g. "Monsoon Ready Service", "Unknown issue"). Matched on the service
-    // name; override the term with POCKIT_HEALTHCHECK_MATCH if it ever changes.
-    const term = process.env.POCKIT_HEALTHCHECK_MATCH ?? "health\\s*check";
-    const isHealthCheck = new RegExp(term, "i");
-    const hcRows = json.data.filter((r) =>
-      isHealthCheck.test(`${r.SERVICE_NAME ?? ""} ${r.SERVICE_FULL_NAME ?? ""}`),
-    );
+    // Which assigned jobs are Health Check jobs is NOT decided by the service
+    // name — a service like "SSD Upgrade" can require a Health Check while not
+    // being named one. The authoritative signal is service_master.
+    // REQUIRES_HEALTH_CHECK (resolved via SERVICE_ID), which the Technician App
+    // uses too. We can't read that flag off these job rows, so we return every
+    // assigned job here and let the caller keep only the orders whose per-order
+    // GET /v1/orders/:orderId/health-check reports requiresHealthCheck === true.
+    const hcRows = json.data;
     // Return every assigned Health Check order, tagging whether the on-site job
     // has been STARTED (job_card.TRACK_STATUS === 'SJ'). Not-yet-started orders
     // surface as "Upcoming"; a scan can only begin once the job is started, which
@@ -182,6 +186,11 @@ export async function fetchTechnicianJobs(
         orderId: String(r.ORDER_ID ?? r.ORDER_NO ?? r.ORDER_NUMBER ?? ""),
         serviceOrderNo: String(r.ORDER_NUMBER || r.ORDER_NO || r.SERVICE_ORDER_NO || ""),
         jobCardNo: String(r.JOB_CARD_NO ?? r.JOB_CARD_NUMBER ?? ""),
+        // Internal numeric job_card.ID. getJobsForTechnician returns job_card
+        // rows, so the row's own `ID` is the job_card id; the other keys are
+        // defensive fallbacks in case the backend renames the column. If the
+        // /api/orders log shows this resolving blank, add the real key here.
+        jobCardId: String(r.ID ?? r.JOB_CARD_ID ?? r.JOBCARD_ID ?? ""),
         customerId: String(r.CUSTOMER_ID ?? ""),
         customerName: String(r.CUSTOMER_NAME ?? ""),
         customerMobile: String(r.CUSTOMER_MOBILE_NUMBER ?? r.CUSTOMER_MOBILE ?? ""),
