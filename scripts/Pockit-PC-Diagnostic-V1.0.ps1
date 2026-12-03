@@ -22,7 +22,13 @@ function Log($msg){ try{ Add-Content -Path $logFile -Value "$(Get-Date -Format '
 function Progress($percent,$stage,$message){
  try{
   $liveFindings.Add([PSCustomObject]@{At=(Get-Date).ToString("o");Stage=$stage;Text=$message})
-  $body=[ordered]@{Percent=$percent;Stage=$stage;Message=$message;Findings=@($liveFindings.ToArray())}|ConvertTo-Json -Depth 10
+  # Send only the most recent findings, not the whole cumulative list. The array
+  # grows with every Progress call; left unbounded it can push the /progress body
+  # over the backend's JSON body limit (413) - which is swallowed here, silently
+  # freezing the UI's percent at the last accepted update. A bounded tail keeps the
+  # live timeline (the UI shows the latest stages) without ever tripping the cap.
+  $all=$liveFindings.ToArray();$tail=if($all.Count-gt60){@($all[($all.Count-60)..($all.Count-1)])}else{@($all)}
+  $body=[ordered]@{Percent=$percent;Stage=$stage;Message=$message;Findings=$tail}|ConvertTo-Json -Depth 4
   Invoke-RestMethod -Uri "$BackendUrl/api/sessions/$SessionId/progress" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ErrorAction Stop -TimeoutSec 12 | Out-Null
  }catch{ Log "Progress POST failed: $($_.Exception.Message)" }
 }
@@ -372,8 +378,20 @@ $report.DiagnosticErrors=$errors.ToArray()
 
 Log "Scan complete, posting to $BackendUrl/api/sessions/$SessionId/complete"
 $posted=$false;$lastErr="The diagnostic engine could not post its results."
-$json = $report | ConvertTo-Json -Depth 20
+# Keep the /complete body under the backend's JSON body-parser cap (~100KB
+# express.json() default). On startup/USB/adapter-heavy machines these few raw
+# arrays dominate the payload and 413 it. The Checks/Summary counts above are
+# already computed from the FULL data, so bounding the raw rows here drops only
+# detail, never a signal. Counts are preserved (Startup.Count etc. set earlier).
+function Cap($arr,$n){ if($arr-and$arr.Count-gt$n){@($arr[0..($n-1)])}else{$arr} }
+if($report.AutomaticDiagnostics.Startup){ $report.AutomaticDiagnostics.Startup.Items=Cap $report.AutomaticDiagnostics.Startup.Items 40 }
+if($report.AutomaticDiagnostics.Components){ $report.AutomaticDiagnostics.Components.USB=Cap $report.AutomaticDiagnostics.Components.USB 40 }
+if($report.AutomaticDiagnostics.Network){ $report.AutomaticDiagnostics.Network.Adapters=Cap $report.AutomaticDiagnostics.Network.Adapters 25 }
+# Depth 10 fully covers the report's real nesting (report > AutomaticDiagnostics >
+# section > array > object ≈ 5 levels); 20 only risked bloating the body.
+$json = $report | ConvertTo-Json -Depth 10
 $bytes=[System.Text.Encoding]::UTF8.GetBytes($json)
+Log "complete body = $($bytes.Length) bytes"
 foreach($attempt in 1..2){
  try{
   # MUST bound this POST. Without -TimeoutSec, Windows PowerShell defaults to 0
