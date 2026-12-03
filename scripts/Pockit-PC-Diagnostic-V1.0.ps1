@@ -373,16 +373,27 @@ $report.DiagnosticErrors=$errors.ToArray()
 Log "Scan complete, posting to $BackendUrl/api/sessions/$SessionId/complete"
 $posted=$false;$lastErr="The diagnostic engine could not post its results."
 $json = $report | ConvertTo-Json -Depth 20
-$bytes=[System.Text.Encoding]::UTF8.GetBytes($json)
+# Send the report as a multipart/form-data "report" part (JSON data — NOT a PDF),
+# instead of a raw application/json body. A multipart part is not subject to the
+# JSON body-parser size cap (e.g. express.json()'s ~100KB default) that was
+# 413-ing the full report. BACKEND CONTRACT: POST /api/sessions/:id/complete must
+# read the report from the "report" multipart part (e.g. multer
+# upload.single("report") -> JSON.parse(req.file.buffer), or a text field
+# req.body.report) instead of express.json(); raise multer limits.fileSize if set.
+$boundary="----PockitHC$([guid]::NewGuid().ToString('N'))"
+$LF="`r`n"
+$head="--$boundary$LF" + "Content-Disposition: form-data; name=`"report`"; filename=`"report.json`"$LF" + "Content-Type: application/json$LF$LF"
+$tail="$LF--$boundary--$LF"
+$bytes=[System.Text.Encoding]::UTF8.GetBytes($head + $json + $tail)
 foreach($attempt in 1..2){
  try{
   # MUST bound this POST. Without -TimeoutSec, Windows PowerShell defaults to 0
-  # (indefinite): if the backend/nginx rejects an oversized body (413) and stops
+  # (indefinite): if the backend rejects an oversized body (413) and stops
   # reading the request mid-upload, the connection half-stalls and the agent hangs
   # forever here — the scan sits at ~99% "Finalizing" and never resolves (the UI's
   # only escape is the backend's 20-min stalled flag). A bounded timeout turns a
   # stuck scan into a clean failure that falls through to the /fail post below.
-  Invoke-RestMethod -Uri "$BackendUrl/api/sessions/$SessionId/complete" -Method Post -ContentType "application/json; charset=utf-8" -Body $bytes -ErrorAction Stop -TimeoutSec 60 | Out-Null
+  Invoke-RestMethod -Uri "$BackendUrl/api/sessions/$SessionId/complete" -Method Post -ContentType "multipart/form-data; boundary=$boundary" -Body $bytes -ErrorAction Stop -TimeoutSec 60 | Out-Null
   $posted=$true;Log "Posted successfully.";break
  }catch{
   $lastErr=$_.Exception.Message
