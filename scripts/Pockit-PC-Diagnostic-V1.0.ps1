@@ -251,7 +251,12 @@ $probs=@($dev|?{$_.ConfigManagerErrorCode-and$_.ConfigManagerErrorCode-ne0})
 # (won't start, driver missing/corrupt, resource conflict, etc).
 $probsDisabled=@($probs|?{$_.ConfigManagerErrorCode-eq22})
 $probsOther=@($probs|?{$_.ConfigManagerErrorCode-ne22})
-$report.AutomaticDiagnostics.Drivers=[ordered]@{DeviceCount=$dev.Count;ProblemCount=$probs.Count;DisabledCount=$probsDisabled.Count;OtherProblemCount=$probsOther.Count;Problems=$probs;Drivers=$drv}
+# Keep the counts + the problem subset (all the report actually surfaces); do
+# NOT embed the full Win32_PnPSignedDriver list ($drv). On driver-heavy machines
+# that array (hundreds of rows at -Depth 20) dominates the /complete payload and
+# trips the Pockit backend's body-size limit (413 Payload Too Large). Replace it
+# with a cheap unsigned-driver aggregate, which is the only signal worth keeping.
+$report.AutomaticDiagnostics.Drivers=[ordered]@{DeviceCount=$dev.Count;ProblemCount=$probs.Count;DisabledCount=$probsDisabled.Count;OtherProblemCount=$probsOther.Count;Problems=$probs;UnsignedDriverCount=@($drv|?{$_.IsSigned-eq$false}).Count}
 # Name the actual device(s) instead of just a count - "1 device with a
 # problem code" tells a technician nothing they can act on; the device name
 # and Device Manager error code do.
@@ -366,14 +371,34 @@ $report.Summary=[ordered]@{Checks=$checks.Count;Attention=$attention;Watch=$watc
 $report.DiagnosticErrors=$errors.ToArray()
 
 Log "Scan complete, posting to $BackendUrl/api/sessions/$SessionId/complete"
-try{
- $json = $report | ConvertTo-Json -Depth 20
- Invoke-RestMethod -Uri "$BackendUrl/api/sessions/$SessionId/complete" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($json)) -ErrorAction Stop | Out-Null
- Log "Posted successfully."
-}catch{
- Log "FAILED to post results: $($_.Exception.Message)"
+$posted=$false;$lastErr="The diagnostic engine could not post its results."
+$json = $report | ConvertTo-Json -Depth 20
+$bytes=[System.Text.Encoding]::UTF8.GetBytes($json)
+foreach($attempt in 1..2){
  try{
-  $failBody = @{ error = "$($_.Exception.Message)" } | ConvertTo-Json
-  Invoke-RestMethod -Uri "$BackendUrl/api/sessions/$SessionId/fail" -Method Post -ContentType "application/json" -Body $failBody -ErrorAction Stop | Out-Null
+  # MUST bound this POST. Without -TimeoutSec, Windows PowerShell defaults to 0
+  # (indefinite): if the backend/nginx rejects an oversized body (413) and stops
+  # reading the request mid-upload, the connection half-stalls and the agent hangs
+  # forever here — the scan sits at ~99% "Finalizing" and never resolves (the UI's
+  # only escape is the backend's 20-min stalled flag). A bounded timeout turns a
+  # stuck scan into a clean failure that falls through to the /fail post below.
+  Invoke-RestMethod -Uri "$BackendUrl/api/sessions/$SessionId/complete" -Method Post -ContentType "application/json; charset=utf-8" -Body $bytes -ErrorAction Stop -TimeoutSec 60 | Out-Null
+  $posted=$true;Log "Posted successfully.";break
+ }catch{
+  $lastErr=$_.Exception.Message
+  $code=$null;try{if($_.Exception.Response){$code=[int]$_.Exception.Response.StatusCode}}catch{}
+  Log "Attempt $attempt to post results failed ($code): $lastErr"
+  # A 4xx (e.g. 413) is deterministic — retrying the same body won't help, and a
+  # half-stalled 413 upload would only burn another 60s. Retry ONCE for transient
+  # failures (timeout / 5xx / network blip); never for 4xx.
+  if($attempt -ge 2 -or ($code -ge 400 -and $code -lt 500)){break}
+  Start-Sleep 3
+ }
+}
+if(-not $posted){
+ # Always resolve the session so the UI leaves the "running"/"Finalizing" state.
+ try{
+  $failBody = @{ error = "$lastErr" } | ConvertTo-Json
+  Invoke-RestMethod -Uri "$BackendUrl/api/sessions/$SessionId/fail" -Method Post -ContentType "application/json" -Body $failBody -ErrorAction Stop -TimeoutSec 15 | Out-Null
  }catch{}
 }
