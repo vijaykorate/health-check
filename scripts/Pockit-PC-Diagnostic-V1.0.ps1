@@ -28,7 +28,7 @@ function Progress($percent,$stage,$message){
   # freezing the UI's percent at the last accepted update. A bounded tail keeps the
   # live timeline (the UI shows the latest stages) without ever tripping the cap.
   $all=$liveFindings.ToArray();$tail=if($all.Count-gt60){@($all[($all.Count-60)..($all.Count-1)])}else{@($all)}
-  $body=[ordered]@{Percent=$percent;Stage=$stage;Message=$message;Findings=$tail}|ConvertTo-Json -Depth 4
+  $body=[ordered]@{Percent=$percent;Stage=$stage;Message=$message;Findings=$tail}|ConvertTo-Json -Depth 4 -Compress
   Invoke-RestMethod -Uri "$BackendUrl/api/sessions/$SessionId/progress" -Method Post -ContentType "application/json; charset=utf-8" -Body ([System.Text.Encoding]::UTF8.GetBytes($body)) -ErrorAction Stop -TimeoutSec 12 | Out-Null
  }catch{ Log "Progress POST failed: $($_.Exception.Message)" }
 }
@@ -75,7 +75,10 @@ function BatteryHealthReport{
 }
 function PowerSnapshot{
  $b=@(Safe "PowerBattery" {Get-CimInstance Win32_Battery|Select-Object Name,Status,EstimatedChargeRemaining,BatteryStatus})
- $acpi=Safe "ACPI" {Get-CimInstance -Namespace root\wmi -Class BatteryStatus|Select-Object -First 1}
+ # Select scalar fields only. Without a field list this returns the whole
+ # CimInstance, which serializes its full class/system metadata (~17KB) and was
+ # the single largest contributor to the oversized /complete body.
+ $acpi=Safe "ACPI" {Get-CimInstance -Namespace root\wmi -Class BatteryStatus|Select-Object -First 1 Charging,Discharging,PowerOnline,Critical,RemainingCapacity,Rate,Voltage,Tag,InstanceName}
  $scheme=Safe "PowerScheme" {powercfg /getactivescheme}
  [PSCustomObject]@{Time=(Get-Date).ToString("o");Battery=$b;ACPIBatteryStatus=$acpi;ActivePowerScheme="$scheme"}
 }
@@ -389,7 +392,10 @@ if($report.AutomaticDiagnostics.Components){ $report.AutomaticDiagnostics.Compon
 if($report.AutomaticDiagnostics.Network){ $report.AutomaticDiagnostics.Network.Adapters=Cap $report.AutomaticDiagnostics.Network.Adapters 25 }
 # Depth 10 fully covers the report's real nesting (report > AutomaticDiagnostics >
 # section > array > object ≈ 5 levels); 20 only risked bloating the body.
-$json = $report | ConvertTo-Json -Depth 10
+# -Compress removes ConvertTo-Json's pretty-print whitespace, which on the nested
+# report was ~87% of the body (247KB pretty -> ~14KB compressed) and the primary
+# cause of the 413. Without it, indentation alone blows past the backend's cap.
+$json = $report | ConvertTo-Json -Depth 10 -Compress
 $bytes=[System.Text.Encoding]::UTF8.GetBytes($json)
 Log "complete body = $($bytes.Length) bytes"
 foreach($attempt in 1..2){
