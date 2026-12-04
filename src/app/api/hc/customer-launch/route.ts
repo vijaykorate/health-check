@@ -30,6 +30,13 @@ export async function POST(request: Request) {
     `v1/orders/${encodeURIComponent(orderId)}/health-check/public`,
     {},
   );
+  // TEMP DIAGNOSTIC (remove once confirmed): what the public endpoint returns at
+  // launch — session + the consent field shape the Customer App relies on.
+  console.log(
+    `[hc/customer-launch] order=${orderId} ok=${r.ok} status=${r.status} keys=${Object.keys(
+      r.data ?? {},
+    ).join(",")}`,
+  );
   if (!r.ok) {
     const status = r.status === 404 || r.httpStatus === 404 ? 404 : r.status >= 400 ? r.status : 404;
     return NextResponse.json(
